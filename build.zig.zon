@@ -1,0 +1,16 @@
+.{
+    .name = .launcher,
+    .fingerprint = 0x7b9c35159bfbc084,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .dvui = .{ .path = "../dvui" },
+        .views = .{ .path = "../views" },
+        .nalume_ui = .{ .path = "../nalume-ui" },
+        .system_icons = .{ .path = "../system-icons" },
+        .system_fonts = .{ .path = "../system-fonts" },
+        .desktop_entry = .{ .path = "../desktop-entry" },
+        .desktop_launch = .{ .path = "../desktop-launch" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

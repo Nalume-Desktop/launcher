@@ -1,0 +1,54 @@
+const std = @import("std");
+const views = @import("views");
+const Theme = @import("nalume_ui").theme;
+const Fonts = @import("nalume_ui").fonts.Fonts;
+const Controller = @import("controller.zig");
+const Settings = @import("settings.zig");
+
+pub const usage = "Usage: launcher [--help]\n\nOpen the fullscreen application launcher.\nSettings: $XDG_CONFIG_HOME/launcher/launcher.json\n          (default: $HOME/.config/launcher/launcher.json)\n";
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h"))) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, usage);
+        return;
+    }
+    if (args.len != 1) return error.InvalidArguments;
+    const config_dir = try Settings.configDirectory(init.gpa, init.environ_map);
+    defer if (config_dir) |path| init.gpa.free(path);
+    const controller = try Controller.create(init.gpa, init.io, init.environ_map, config_dir);
+    defer controller.destroy();
+    const fonts = try Fonts.create(init.gpa, init.io, init.environ_map, "launcher");
+    defer fonts.destroy();
+    var manager = try views.Manager.connect(init.gpa, init.io, null);
+    defer manager.deinit();
+    manager.font_hooks = fonts.hooks();
+    const view = try manager.createLayer(.{
+        .layer = .overlay,
+        .namespace = "launcher",
+        .width = 0,
+        .height = 0,
+        .anchor = .{ .top = true, .bottom = true, .left = true, .right = true },
+        .exclusive_zone = -1,
+        .keyboard_interactivity = .exclusive,
+    });
+    view.backend.background_color = .{ 0, 0, 0, 0 };
+    controller.opened();
+    while (view.isOpen()) {
+        try manager.dispatchWithTimeout(@min(if (controller.busy() or fonts.busy()) @as(i32, 16) else 120, view.nextRenderTimeoutMs()));
+        if (!view.isOpen()) break;
+        if (fonts.poll(view) or fonts.busy()) view.requestRedraw();
+        const now = std.Io.Clock.awake.now(init.io).nanoseconds;
+        if (controller.poll(@intCast(@divTrunc(now, std.time.ns_per_ms)), true)) view.frame_deadline_ns = 0;
+        if (controller.close_requested) break;
+        if (!view.renderReady()) continue;
+        const size = view.backend.windowSize();
+        try view.begin();
+        Theme.install(.{}, false);
+        fonts.applyTheme();
+        controller.state.native = &view.backend;
+        const result = controller.render(size.w, size.h);
+        try view.end();
+        if (result.close) break;
+    }
+}
