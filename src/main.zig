@@ -5,7 +5,7 @@ const Fonts = @import("nalume_ui").fonts.Fonts;
 const Controller = @import("controller.zig");
 const Settings = @import("settings.zig");
 
-pub const usage = "Usage: launcher [--help]\n\nOpen the fullscreen application launcher.\nSettings: $XDG_CONFIG_HOME/launcher/launcher.json\n          (default: $HOME/.config/launcher/launcher.json)\n";
+pub const usage = "Usage: launcher [--help]\n\nOpen the fullscreen application launcher.\nSettings: $XDG_CONFIG_HOME/nalume/launcher/launcher.json\n          (default: $HOME/.config/nalume/launcher/launcher.json)\n";
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -14,11 +14,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (args.len != 1) return error.InvalidArguments;
-    const config_dir = try Settings.configDirectory(init.gpa, init.environ_map);
+    const config_dir = try Settings.prepareConfigDirectory(init.gpa, init.io, init.environ_map);
     defer if (config_dir) |path| init.gpa.free(path);
     const controller = try Controller.create(init.gpa, init.io, init.environ_map, config_dir);
     defer controller.destroy();
-    const fonts = try Fonts.create(init.gpa, init.io, init.environ_map, "launcher");
+    const fonts = try Fonts.createInConfigDirectory(init.gpa, init.io, config_dir);
     defer fonts.destroy();
     var manager = try views.Manager.connect(init.gpa, init.io, null);
     defer manager.deinit();

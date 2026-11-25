@@ -163,9 +163,9 @@ test "launcher corrupt load remains intact and stale saves conflict" {
     defer a.free(oversized);
     try std.testing.expectError(error.LauncherDocumentTooLarge, parse(a, oversized));
     try std.testing.expectError(error.InvalidUtf8, parse(a, "\xff"));
-    const derived = (try configPath(a, "/tmp/config/launcher")).?;
+    const derived = (try configPath(a, "/tmp/config/nalume/launcher")).?;
     defer a.free(derived);
-    try std.testing.expectEqualStrings("/tmp/config/launcher/launcher.json", derived);
+    try std.testing.expectEqualStrings("/tmp/config/nalume/launcher/launcher.json", derived);
 }
 
 test "free positions survive save reload and removal without gravity" {
