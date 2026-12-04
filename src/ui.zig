@@ -190,7 +190,7 @@ pub fn render(state: *State, config: *Model.Config, apps: []const Catalog.App, i
         blur.init(.{ .w = width, .h = height }, now);
     }
     // Paint adjacent regions, never an opaque backdrop beneath the sidebar.
-    var backdrop = dvui.box(@src(), .{}, .{ .rect = .{ .x = state.sidebar_width, .w = @max(0, width - state.sidebar_width), .h = height }, .padding = .{}, .margin = .{}, .background = true, .color_fill = .{ .color = Theme.surfaceColor(C.background) } });
+    var backdrop = dvui.box(@src(), .{}, .{ .rect = .{ .x = state.sidebar_width, .w = @max(0, width - state.sidebar_width), .h = height }, .padding = .{}, .margin = .{}, .background = true, .color_fill = .{ .color = C.background } });
     backdrop.deinit();
     if (state.sidebar_width > 0) {
         var panel = dvui.box(@src(), .{}, .{ .rect = .{ .w = state.sidebar_width, .h = height }, .background = true, .color_fill = .{ .color = C.sidebar }, .padding = .{}, .margin = .{} });
@@ -371,7 +371,7 @@ fn dragFeedback(state: *State, config: *Model.Config, apps: []const Catalog.App,
         source = landing.source;
     } else return;
     var floating: dvui.FloatingWidget = undefined;
-    floating.init(@src(), .{ .mouse_events = false }, .{ .rect = .cast(rect.toNatural()), .padding = .{}, .margin = .{}, .border = .all(1), .color_border = .{ .color = C.accent }, .background = true, .color_fill = .{ .color = tileFill(config, source) }, .corners = .all(10), .role = .none });
+    floating.init(@src(), .{ .mouse_events = false }, .{ .rect = .cast(rect.toNatural()), .padding = .{}, .margin = .{}, .border = .all(1), .color_border = .{ .color = C.accent }, .background = true, .color_fill = .{ .color = tileFill(config, source) }, .corners = .all(Theme.radii.control), .role = .none });
     defer floating.deinit();
     floating.data().borderAndBackground(.{});
     const natural = rect.toNatural();
@@ -432,7 +432,7 @@ fn searchDetails(state: *State, config: *Model.Config, apps: []const Catalog.App
     const panel_width = @max(0, width - left - 24);
     const panel_height = @max(0, height - 76);
     if (panel_width < 240) return;
-    var panel = dvui.box(@src(), .{}, .{ .rect = .{ .x = left, .y = 24, .w = panel_width, .h = panel_height }, .padding = .{}, .margin = .{}, .corners = .all(12), .background = true, .color_fill = .{ .color = C.surface } });
+    var panel = dvui.box(@src(), .{}, .{ .rect = .{ .x = left, .y = 24, .w = panel_width, .h = panel_height }, .padding = .{}, .margin = .{}, .corners = .all(Theme.radii.surface), .background = true, .color_fill = .{ .color = C.surface } });
     defer panel.deinit();
     paintIcon(icons, app, .{ .x = 32, .y = 32, .w = 72, .h = 72 }, 0);
     label(@src(), app.name, .{ .x = 128, .y = 37, .w = @max(0, panel_width - 160), .h = 39 }, C.text, 26);
@@ -549,17 +549,11 @@ fn dropZone(state: *State, wd: *dvui.WidgetData, target: Target, center: bool) v
         state.drop.?.placement = ghost;
     }
 }
-// Original artboard swatches, stable across moves and catalog refreshes.
+// Keep tile shades stable across moves while drawing from the active theme.
 fn tileFill(config: *Model.Config, target: Target) dvui.Color {
     if (config.get(target.tile)) |tile| if (tile.folder or tile.parent != 0) return C.raised;
-    const swatches = [_]dvui.Color{
-        .{ .r = 0x39, .g = 0x48, .b = 0x3F },
-        .{ .r = 0x3E, .g = 0x49, .b = 0x44 },
-        .{ .r = 0x30, .g = 0x48, .b = 0x3B },
-        .{ .r = 0x35, .g = 0x44, .b = 0x4A },
-        .{ .r = 0x4C, .g = 0x44, .b = 0x38 },
-    };
-    return Theme.surfaceColor(swatches[std.hash.Wyhash.hash(0, target.app.slice()) % swatches.len]);
+    const shade: f32 = @floatFromInt(std.hash.Wyhash.hash(0, target.app.slice()) % 5);
+    return C.surface.lerp(C.raised, 0.25 + shade * 0.15);
 }
 
 fn appButton(state: *State, config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, target: Target, rect: dvui.Rect, row: bool, id: usize, result: *Result) void {
@@ -575,7 +569,7 @@ fn appButton(state: *State, config: *Model.Config, apps: []const Catalog.App, ic
     };
     const accessible_name = if (folder) std.fmt.allocPrint(dvui.currentWindow().arena(), "{s}，{d} 个应用", .{ name, members }) catch name else name;
     var button: dvui.ButtonWidget = undefined;
-    button.init(@src(), .{ .draw_focus = state.keyboard }, .{ .id_extra = id, .rect = rect, .label = .{ .text = accessible_name }, .padding = .{}, .margin = .{}, .border = .{}, .corners = .all(10), .background = !row, .color_fill = .{ .color = if (row) C.selected else tileFill(config, target) }, .color_fill_hover = .{ .color = if (row) C.raised else tileFill(config, target).lerp(C.selected, 0.2) }, .color_fill_press = .{ .color = C.selected } });
+    button.init(@src(), .{ .draw_focus = state.keyboard }, .{ .id_extra = id, .rect = rect, .label = .{ .text = accessible_name }, .padding = .{}, .margin = .{}, .border = .{}, .corners = .all(Theme.radii.control), .background = !row, .color_fill = .{ .color = if (row) C.selected else tileFill(config, target) }, .color_fill_hover = .{ .color = if (row) C.raised else tileFill(config, target).lerp(C.selected, 0.2) }, .color_fill_press = .{ .color = C.selected } });
     if (folder) if (button.data().accesskit_node()) |node| {
         dvui.AccessKit.nodeSetExpanded(node, state.folder == target.tile);
     };
@@ -696,21 +690,21 @@ fn folderPopup(state: *State, config: *Model.Config, apps: []const Catalog.App, 
     const old_alpha = dvui.alpha(openness);
     defer dvui.alphaSet(old_alpha);
     // FloatingWindow uses its text color for the modal scrim; keep it explicitly black.
-    var popup = dvui.floatingWindow(@src(), .{ .rect = &rect, .modal = true, .modal_alpha = @intFromFloat(100 * openness), .resize = .none, .window_avoid = .none }, Controls.menuSurfaceOptions(.{ .padding = .{}, .background = false, .border = .{}, .corners = .all(16), .color_text = .{ .color = .{ .r = 0, .g = 0, .b = 0 } }, .tag = "launcher-folder" }));
+    var popup = dvui.floatingWindow(@src(), .{ .rect = &rect, .modal = true, .modal_alpha = @intFromFloat(100 * openness), .resize = .none, .window_avoid = .none }, Controls.menuSurfaceOptions(.{ .padding = .{}, .background = false, .border = .{}, .color_text = .{ .color = .{ .r = 0, .g = 0, .b = 0 } }, .tag = "launcher-folder" }));
     defer popup.deinit();
     state.folder_rect = popup.data().rectScale().r;
     if (backdrop_blur) |blur| if (blur.small) |texture| {
         const bounds = state.folder_rect;
         if (bounds.w > 0 and bounds.h > 0 and blur.rect.w > 0 and blur.rect.h > 0) {
             dvui.renderTexture(texture, popup.data().rectScale(), .{
-                .corners = .round(16),
+                .corners = .round(Theme.radii.popup),
                 .fade = 1,
                 .uv = .{ .x = (bounds.x - blur.rect.x) / blur.rect.w, .y = (bounds.y - blur.rect.y) / blur.rect.h, .w = bounds.w / blur.rect.w, .h = bounds.h / blur.rect.h },
             }) catch {};
         }
     };
     // Tint and border sit over the blurred sample; foreground content stays sharp.
-    var surface = dvui.box(@src(), .{}, Controls.menuSurfaceOptions(.{ .rect = .{ .w = rect.w, .h = rect.h }, .padding = .{}, .corners = .all(16) }));
+    var surface = dvui.box(@src(), .{}, Controls.menuSurfaceOptions(.{ .rect = .{ .w = rect.w, .h = rect.h }, .padding = .{} }));
     surface.deinit();
     label(@src(), folder.title.slice(), .{ .x = 32, .y = 24, .w = @max(0, rect.w - 64), .h = 40 }, C.text, 24);
     var scroll = dvui.scrollArea(@src(), .{ .scroll_info = &state.folder_scroll }, .{ .rect = .{ .x = (rect.w - content_width) / 2, .y = 88, .w = content_width + 12, .h = @max(0, rect.h - 112) }, .padding = .{}, .margin = .{}, .background = false });
@@ -748,7 +742,7 @@ fn showMenu(state: *State, config: *Model.Config, apps: []const Catalog.App, wid
     const menu = state.menu orelse return;
     const previous = dvui.MenuWidget.Root.set(.{ .ptr = state, .close = closeMenu });
     defer _ = dvui.MenuWidget.Root.set(previous);
-    var floating = dvui.floatingMenu(@src(), .{ .from = .{ .x = menu.point.x, .y = menu.point.y }, .avoid = .none, .style = .popup }, Controls.menuSurfaceOptions(.{ .min_size_content = .{ .w = @min(240, width - 16) }, .max_size_content = .{ .w = @min(240, width - 16), .h = @max(0, height - 32) }, .corners = .all(10) }));
+    var floating = dvui.floatingMenu(@src(), .{ .from = .{ .x = menu.point.x, .y = menu.point.y }, .avoid = .none, .style = .popup }, Controls.menuSurfaceOptions(.{ .min_size_content = .{ .w = @min(240, width - 16) }, .max_size_content = .{ .w = @min(240, width - 16), .h = @max(0, height - 32) } }));
     defer floating.deinit();
     const tile = config.get(menu.target.tile);
     const app = appById(apps, menu.target.app.slice());

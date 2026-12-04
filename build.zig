@@ -18,6 +18,7 @@ fn makeModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const options = .{ .target = target, .optimize = optimize, .backend = if (testing) .testing else .wayland, .@"native-types" = testing };
     const root = b.createModule(.{ .root_source_file = b.path(source), .target = target, .optimize = optimize, .link_libc = true });
     inline for (.{ "dvui", "views", "nalume_ui", "system_icons" }) |name| root.addImport(name, b.dependency(name, options).module(name));
+    if (!testing) root.addImport("appearance_bus", b.dependency("nalume_ui", options).module("appearance_bus"));
     inline for (.{ "desktop_entry", "desktop_launch", "system_fonts" }) |name| root.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     return root;
 }
