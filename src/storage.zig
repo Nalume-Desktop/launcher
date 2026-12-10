@@ -15,26 +15,32 @@ const WireGroup = struct { id: u64, name: []const u8 };
 const WireTile = struct { id: u64, app: []const u8 = "", title: []const u8 = "", folder: bool = false, parent: u64 = 0, group: u64 = 1, size: Model.Size = .medium, position: ?Model.Position = null };
 const Document = struct { schema: u64, next_id: u64, sidebar: bool = true, groups: []const WireGroup, tiles: []const WireTile };
 
-pub fn parse(a: Allocator, bytes: []const u8) !Model.Config {
+pub fn parseInto(a: Allocator, bytes: []const u8, out: *Model.Config) !void {
     if (bytes.len > max_file_size) return error.LauncherDocumentTooLarge;
     if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
     const parsed = try std.json.parseFromSlice(Document, a, bytes, .{ .max_value_len = max_file_size });
     defer parsed.deinit();
     const doc = parsed.value;
-    if (doc.schema != 1 and doc.schema != 2) return error.UnsupportedLauncherSchema;
+    if (doc.schema != 2) return error.UnsupportedLauncherSchema;
     if (doc.groups.len == 0 or doc.groups.len > 32 or doc.tiles.len > Model.capacity) return error.InvalidLayout;
-    var config: Model.Config = .{ .next_id = doc.next_id, .sidebar = doc.sidebar };
+    out.* = .{ .next_id = doc.next_id, .sidebar = doc.sidebar };
     for (doc.groups) |group| {
-        config.groups[config.group_len] = .{ .id = group.id, .name = try Model.Text.init(group.name) };
-        config.group_len += 1;
+        out.groups[out.group_len] = .{ .id = group.id, .name = try Model.Text.init(group.name) };
+        out.group_len += 1;
     }
     for (doc.tiles) |tile| {
-        config.tiles[config.len] = .{ .id = tile.id, .app = try Model.Text.init(tile.app), .title = try Model.Text.init(tile.title), .folder = tile.folder, .parent = tile.parent, .group = tile.group, .size = tile.size, .position = tile.position };
-        config.len += 1;
+        out.tiles[out.len] = .{ .id = tile.id, .app = try Model.Text.init(tile.app), .title = try Model.Text.init(tile.title), .folder = tile.folder, .parent = tile.parent, .group = tile.group, .size = tile.size, .position = tile.position };
+        out.len += 1;
     }
-    try config.validate();
+    try out.validate();
+}
+
+pub fn parse(a: Allocator, bytes: []const u8) !Model.Config {
+    var config: Model.Config = undefined;
+    try parseInto(a, bytes, &config);
     return config;
 }
+
 fn validateText(text: *const Model.Text) !void {
     if (text.len >= text.bytes.len) return error.InvalidText;
     const value = text.slice();
@@ -47,8 +53,7 @@ pub fn encode(a: Allocator, config: *const Model.Config) ![]u8 {
         try validateText(&t.app);
         try validateText(&t.title);
     }
-    var checked = config.*;
-    try checked.validate();
+    try config.validate();
     var groups: [32]WireGroup = undefined;
     var tiles: [Model.capacity]WireTile = undefined;
     for (config.groups[0..config.group_len], 0..) |*g, i| groups[i] = .{ .id = g.id, .name = g.name.slice() };
@@ -58,14 +63,28 @@ pub fn encode(a: Allocator, config: *const Model.Config) ![]u8 {
     if (bytes.len > max_file_size) return error.LauncherDocumentTooLarge;
     return bytes;
 }
-pub fn load(a: Allocator, io: std.Io, path: ?[]const u8) !Loaded {
-    const destination = path orelse return .{ .config = Model.Config.init(), .hash = null };
+
+pub fn loadInto(a: Allocator, io: std.Io, path: ?[]const u8, out: *Model.Config) !?u64 {
+    const destination = path orelse {
+        out.* = Model.Config.init();
+        return null;
+    };
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, destination, a, .limited(max_file_size)) catch |err| switch (err) {
-        error.FileNotFound => return .{ .config = Model.Config.init(), .hash = null },
+        error.FileNotFound => {
+            out.* = Model.Config.init();
+            return null;
+        },
         else => return err,
     };
     defer a.free(bytes);
-    return .{ .config = try parse(a, bytes), .hash = std.hash.Wyhash.hash(0, bytes) };
+    try parseInto(a, bytes, out);
+    return std.hash.Wyhash.hash(0, bytes);
+}
+
+pub fn load(a: Allocator, io: std.Io, path: ?[]const u8) !Loaded {
+    var config: Model.Config = undefined;
+    const hash = try loadInto(a, io, path, &config);
+    return .{ .config = config, .hash = hash };
 }
 fn checkSource(a: Allocator, io: std.Io, destination: []const u8, expected: ?u64) !void {
     const current = std.Io.Dir.cwd().readFileAlloc(io, destination, a, .limited(max_file_size)) catch |err| switch (err) {
@@ -99,7 +118,7 @@ pub fn save(a: Allocator, io: std.Io, path: ?[]const u8, config: *const Model.Co
         };
         var open = true;
         defer if (open) file.close(io);
-        defer std.Io.Dir.cwd().deleteFile(io, temporary) catch {};
+        errdefer std.Io.Dir.cwd().deleteFile(io, temporary) catch {};
         try file.writeStreamingAll(io, bytes);
         try file.sync(io);
         file.close(io);
@@ -136,13 +155,16 @@ test "launcher roundtrip preserves order folder membership size groups and UTF8 
     restored = config;
     restored.get(app).?.app.len = 999;
     try std.testing.expectError(error.InvalidText, encode(a, &restored));
+    try std.testing.expectError(error.UnsupportedLauncherSchema, parse(a, "{\"schema\":1,\"next_id\":2,\"groups\":[{\"id\":1,\"name\":\"日常\"}],\"tiles\":[]}"));
 }
 test "launcher corrupt load remains intact and stale saves conflict" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/launcher.json", .{tmp.sub_path});
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const path = try std.fs.path.join(a, &.{ dir_path, "launcher.json" });
     defer a.free(path);
     var initial = try load(a, io, path);
     const first = try save(a, io, path, &initial.config, initial.hash);

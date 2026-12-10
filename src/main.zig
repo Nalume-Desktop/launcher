@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) !void {
     if (appearance_path) |path| appearance.load(init.gpa, init.io, path, .startup) catch |err| {
         std.log.warn("Could not load launcher appearance: {s}", .{@errorName(err)});
     };
-    const config_dir = try Settings.prepareConfigDirectory(init.gpa, init.io, init.environ_map);
+    const config_dir = try Settings.configDirectory(init.gpa, init.environ_map);
     defer if (config_dir) |path| init.gpa.free(path);
     const controller = try Controller.create(init.gpa, init.io, init.environ_map, config_dir);
     defer controller.destroy();
@@ -55,9 +55,9 @@ pub fn main(init: std.process.Init) !void {
                 view.requestRedraw();
             } else |err| std.log.warn("Could not reload launcher appearance: {s}", .{@errorName(err)});
         };
-        if (fonts.poll(view) or fonts.busy()) view.requestRedraw();
+        if (fonts.poll()) view.requestRedraw();
         const now = std.Io.Clock.awake.now(init.io).nanoseconds;
-        if (controller.poll(@intCast(@divTrunc(now, std.time.ns_per_ms)), true)) view.frame_deadline_ns = 0;
+        if (controller.poll(@intCast(@divTrunc(now, std.time.ns_per_ms)), true)) view.requestRedraw();
         if (controller.close_requested) break;
         if (!view.renderReady()) continue;
         const size = view.backend.windowSize();

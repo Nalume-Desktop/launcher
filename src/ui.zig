@@ -6,7 +6,6 @@ const Model = @import("model.zig");
 const Catalog = @import("catalog.zig");
 const Controls = @import("nalume_ui").components;
 const Theme = @import("nalume_ui").theme;
-const desktopFont = @import("nalume_ui").desktopFont;
 const DesktopIcons = @import("system_icons");
 const Files = DesktopIcons;
 const C = &Theme.colors;
@@ -34,6 +33,7 @@ const Edit = union(enum) {
 pub const State = struct {
     search: Model.Search = .{},
     native: ?*@import("views").Native = null,
+    ime_allocator: ?std.mem.Allocator = null,
     search_ime: @import("views").ImeEntry.State = .{},
     rename_ime: @import("views").ImeEntry.State = .{},
     initialized: bool = false,
@@ -65,10 +65,15 @@ pub const State = struct {
     undo: ?Model.Config = null,
     message: ?[]const u8 = null,
     pub fn deinit(self: *State, gpa: std.mem.Allocator) void {
-        self.search_ime.deinit(gpa);
-        self.rename_ime.deinit(gpa);
+        const allocator = self.ime_allocator orelse gpa;
+        self.search_ime.deinit(allocator);
+        self.rename_ime.deinit(allocator);
     }
 };
+
+pub fn gridRows(height: f32) usize {
+    return @intFromFloat(std.math.clamp(@floor((height - 120) / 112), 2, 16));
+}
 
 fn appById(apps: []const Catalog.App, id: []const u8) ?Catalog.App {
     for (apps) |app| if (std.mem.eql(u8, app.id, id)) return app;
@@ -77,8 +82,8 @@ fn appById(apps: []const Catalog.App, id: []const u8) ?Catalog.App {
 fn targetFor(tile: Model.Tile) Target {
     return .{ .tile = tile.id, .app = tile.app, .group = tile.group, .parent = tile.parent };
 }
-fn activate(state: *State, config: *Model.Config, apps: []const Catalog.App, target: Target, result: *Result) void {
-    if (config.get(target.tile)) |tile| if (tile.folder) {
+fn activate(state: *State, config: *const Model.Config, apps: []const Catalog.App, target: Target, result: *Result) void {
+    if (config.getConst(target.tile)) |tile| if (tile.folder) {
         state.folder = tile.id;
         state.folder_started = 0;
         state.folder_closing = false;
@@ -100,7 +105,7 @@ fn routeText(state: *State, target: ?dvui.Id, bytes: []const u8) bool {
     state.drag = null;
     return true;
 }
-fn input(state: *State, config: *Model.Config, root: *dvui.WidgetData, result: *Result) void {
+fn input(state: *State, config: *Model.Config, root: *dvui.WidgetData, loading: bool, result: *Result) void {
     state.release = false;
     state.drop = null;
     for (dvui.events()) |*event| {
@@ -148,7 +153,7 @@ fn input(state: *State, config: *Model.Config, root: *dvui.WidgetData, result: *
                 } else if (key.code == .f5) {
                     result.refresh = true;
                     event.handle(@src(), root);
-                } else if (key.code == .z and key.mod.control() and state.rename == null and dvui.focusedWidgetId() != state.search_id) {
+                } else if (key.code == .z and key.mod.control() and !loading and state.rename == null and dvui.focusedWidgetId() != state.search_id) {
                     if (state.undo) |previous| {
                         config.* = previous;
                         state.undo = null;
@@ -172,7 +177,7 @@ pub fn render(state: *State, config: *Model.Config, apps: []const Catalog.App, i
     }
     var root = dvui.box(@src(), .{}, .{ .rect = .{ .w = width, .h = height }, .padding = .{}, .margin = .{}, .background = false });
     defer root.deinit();
-    input(state, config, root.data(), &result);
+    input(state, config, root.data(), loading, &result);
     // Also request text events while tiles own focus (including a collapsed sidebar).
     dvui.wantTextInput(.{ .x = 24, .y = @max(0, height - 84), .w = 312, .h = 52 });
     const now = dvui.frameTimeNS();
@@ -212,9 +217,9 @@ pub fn render(state: *State, config: *Model.Config, apps: []const Catalog.App, i
         searchDetails(state, config, apps, icons, left, width, height, &result);
     } else tiles(state, config, apps, icons, left, width, height, &result);
     if (err orelse state.message) |message| {
-        label(@src(), message, .{ .x = left, .y = @max(0, height - 42), .w = @max(0, width - left - 24), .h = 28 }, C.danger, 14);
+        label(@src(), message, .{ .x = left, .y = @max(0, height - 42), .w = @max(0, width - left - 24), .h = 28 }, C.danger, .body);
     } else if (loading and apps.len == 0) {
-        label(@src(), "正在加载…", .{ .x = 40, .y = 32, .w = 260, .h = 28 }, C.muted, 16);
+        label(@src(), "正在加载…", .{ .x = 40, .y = 32, .w = 260, .h = 28 }, C.muted, .section);
     }
     if (folder_blur) |blur| blur.deinit();
     if (state.folder != null) folderPopup(state, config, apps, icons, width, height, folder_blur, &result);
@@ -228,7 +233,7 @@ pub fn render(state: *State, config: *Model.Config, apps: []const Catalog.App, i
                 state.landing = .{ .source = drag.source, .from = ghost, .to = drag.origin, .started = dvui.frameTimeNS() };
                 dvui.refresh(null, @src(), null);
                 if (state.drop) |drop| {
-                    const is_folder = if (config.get(drop.target.tile)) |tile| tile.folder else false;
+                    const is_folder = if (config.getConst(drop.target.tile)) |tile| tile.folder else false;
                     state.edit = .{ .drop = .{ .source = drag.source, .target = drop.target, .position = drop.position, .merge = drop.center and (is_folder or (drag.hover == drop.target.tile and dvui.frameTimeNS() - drag.hover_since >= 450 * std.time.ns_per_ms)) } };
                 }
             } else if (state.drop) |drop| {
@@ -241,21 +246,30 @@ pub fn render(state: *State, config: *Model.Config, apps: []const Catalog.App, i
         dvui.captureMouse(null, 0);
     }
     if (state.edit != .none) {
-        state.undo = config.*;
-        if (applyEdit(state, config)) |_| {
-            result.changed = true;
-        } else |failure| {
-            config.* = state.undo.?;
-            state.message = @errorName(failure);
+        if (!loading) {
+            if (commitEdit(state, config)) result.changed = true;
+        } else {
+            state.edit = .none;
         }
-        state.edit = .none;
     }
     state.search.changed();
-    if (config.sidebar != state.search.sidebar) {
+    if (!loading and config.sidebar != state.search.sidebar) {
         config.sidebar = state.search.sidebar;
         result.changed = true;
     }
     return result;
+}
+fn commitEdit(state: *State, config: *Model.Config) bool {
+    const previous = config.*;
+    defer state.edit = .none;
+    if (applyEdit(state, config)) |_| {
+        state.undo = previous;
+        return true;
+    } else |failure| {
+        config.* = previous;
+        state.message = @errorName(failure);
+        return false;
+    }
 }
 fn sameTarget(a: Target, b: Target) bool {
     return a.tile == b.tile and std.mem.eql(u8, a.app.slice(), b.app.slice());
@@ -319,8 +333,8 @@ fn dragRect(drag: Drag, pointer: dvui.Point.Physical) dvui.Rect.Physical {
     }
     return rect;
 }
-fn paintTileContent(config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, target: Target, rect: dvui.Rect, row: bool) void {
-    const tile = config.get(target.tile);
+fn paintTileContent(config: *const Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, target: Target, rect: dvui.Rect, row: bool) void {
+    const tile = config.getConst(target.tile);
     const folder = if (tile) |item| item.folder else false;
     const app = appById(apps, target.app.slice());
     const name = if (folder) tile.?.title.slice() else if (app) |item| item.name else target.app.slice();
@@ -338,9 +352,9 @@ fn paintTileContent(config: *Model.Config, apps: []const Catalog.App, icons: ?*D
         const size: f32 = if (row) 36 else 46;
         paintIcon(icons, app, .{ .x = if (row) 16 else (rect.w - size) / 2, .y = if (row) 8 else (rect.h - size) / 2 - 9, .w = size, .h = size }, 0);
     }
-    label(@src(), name, .{ .x = if (row) 68 else 14, .y = if (row) 0 else rect.h - 36, .w = rect.w - (if (row) @as(f32, 76) else 28), .h = if (row) rect.h else 21 }, if (app != null or folder) C.text else C.muted, if (row) 16 else 14);
+    label(@src(), name, .{ .x = if (row) 68 else 14, .y = if (row) 0 else rect.h - 36, .w = rect.w - (if (row) @as(f32, 76) else 28), .h = if (row) rect.h else 21 }, if (app != null or folder) C.text else C.muted, if (row) .section else .body);
 }
-fn dragFeedback(state: *State, config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service) void {
+fn dragFeedback(state: *State, config: *const Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service) void {
     var rect: dvui.Rect.Physical = undefined;
     var source: Target = undefined;
     if (state.drag) |drag| {
@@ -348,7 +362,7 @@ fn dragFeedback(state: *State, config: *Model.Config, apps: []const Catalog.App,
         rect = dragRect(drag, state.pointer);
         source = drag.source;
         if (state.drop) |drop| {
-            const folder = if (config.get(drop.target.tile)) |tile| tile.folder else false;
+            const folder = if (config.getConst(drop.target.tile)) |tile| tile.folder else false;
             const merge = drop.center and (folder or (drag.hover == drop.target.tile and dvui.frameTimeNS() - drag.hover_since >= 450 * std.time.ns_per_ms));
             var marker: dvui.FloatingWidget = undefined;
             var mark = drop.bounds;
@@ -378,15 +392,15 @@ fn dragFeedback(state: *State, config: *Model.Config, apps: []const Catalog.App,
     paintTileContent(config, apps, icons, source, .{ .w = natural.w, .h = natural.h }, false);
 }
 
-fn label(src: std.builtin.SourceLocation, value: []const u8, rect: dvui.Rect, color: dvui.Color, pixels: f32) void {
-    dvui.labelNoFmt(src, value, .{ .align_y = 0.5, .ellipsize = true }, .{ .rect = rect, .font = desktopFont(pixels), .color_text = .{ .color = color }, .padding = .{}, .margin = .{} });
+fn label(src: std.builtin.SourceLocation, value: []const u8, rect: dvui.Rect, color: dvui.Color, role: Theme.Role) void {
+    dvui.labelNoFmt(src, value, .{ .align_y = 0.5, .ellipsize = true }, .{ .rect = rect, .font = Theme.font(role), .color_text = .{ .color = color }, .padding = .{}, .margin = .{} });
 }
 fn plainButton(src: std.builtin.SourceLocation, state: *State, value: []const u8, rect: dvui.Rect) bool {
     var button: dvui.ButtonWidget = undefined;
     button.init(src, .{ .draw_focus = state.keyboard }, .{ .rect = rect, .label = .{ .text = value }, .padding = .{}, .margin = .{}, .border = .{}, .background = false });
     defer button.deinit();
     button.processEvents();
-    label(@src(), value, .{ .w = rect.w, .h = rect.h }, C.muted, 22);
+    label(@src(), value, .{ .w = rect.w, .h = rect.h }, C.muted, .page);
     button.drawFocus();
     return button.clicked();
 }
@@ -394,26 +408,43 @@ fn searchEntry(state: *State, apps: []const Catalog.App, height: f32, result: *R
     // Reset retained selection when routing text from outside the entry.
     // textSet clears first, so its source must not alias the backing buffer.
     const routed = state.search.buffer;
-    var entry: dvui.TextEntryWidget = undefined;
-    if (state.native) |native| native.text_input.beginClipboardScope();
-    entry.init(@src(), .{ .text = .{ .buffer = &state.search.buffer }, .placeholder = "搜索应用" }, Controls.inputOptions(.{ .rect = .{ .x = if (state.search.sidebar) 24 else -400, .y = @max(0, height - 84), .w = 312, .h = 52 }, .font = desktopFont(16), .label = .{ .text = "搜索应用" }, .tag = "launcher-search", .padding = .all(12), .margin = .{} }));
-    if (state.native) |native| state.search_ime.clipboard_requested = native.text_input.endClipboardScope();
-    if (state.native != null and !state.keyboard and state.rename == null and state.menu == null and state.folder == null) dvui.focusWidget(entry.data().id, null, null);
-    state.search_id = entry.data().id;
-    if (state.search.focus_requested) {
-        entry.textSet(std.mem.sliceTo(&routed, 0), false);
-        dvui.focusWidget(entry.data().id, null, null);
-        entry.textLayout.selection.moveCursor(state.routed_selection_start orelse entry.getText().len, false);
-        if (state.routed_selection_start != null) entry.textLayout.selection.moveCursor(entry.getText().len, true);
-        state.routed_selection_start = null;
-        state.search.focus_requested = false;
+    const opts = Controls.inputOptions(.{ .rect = .{ .x = if (state.search.sidebar) 24 else -400, .y = @max(0, height - 84), .w = 312, .h = 52 }, .font = Theme.font(.control), .label = .{ .text = "搜索应用" }, .tag = "launcher-search", .padding = .all(12), .margin = .{} });
+    if (state.native) |native| {
+        state.ime_allocator = native.gpa;
+        const entry = state.search_ime.textEntry(native, @src(), .{ .text = .{ .buffer = &state.search.buffer }, .placeholder = "搜索应用" }, opts, .{});
+        if (!state.keyboard and state.rename == null and state.menu == null and state.folder == null) dvui.focusWidget(entry.data().id, null, null);
+        state.search_id = entry.data().id;
+        if (state.search.focus_requested) {
+            entry.textSet(std.mem.sliceTo(&routed, 0), false);
+            dvui.focusWidget(entry.data().id, null, null);
+            entry.textLayout.selection.moveCursor(state.routed_selection_start orelse entry.getText().len, false);
+            if (state.routed_selection_start != null) entry.textLayout.selection.moveCursor(entry.getText().len, true);
+            state.routed_selection_start = null;
+            state.search.focus_requested = false;
+        }
+        if (entry.enter_pressed) {
+            if (searchApp(state, apps)) |app| result.launch = app.path;
+        }
+        entry.deinit();
+    } else {
+        var entry: dvui.TextEntryWidget = undefined;
+        entry.init(@src(), .{ .text = .{ .buffer = &state.search.buffer }, .placeholder = "搜索应用" }, opts);
+        state.search_id = entry.data().id;
+        if (state.search.focus_requested) {
+            entry.textSet(std.mem.sliceTo(&routed, 0), false);
+            dvui.focusWidget(entry.data().id, null, null);
+            entry.textLayout.selection.moveCursor(state.routed_selection_start orelse entry.getText().len, false);
+            if (state.routed_selection_start != null) entry.textLayout.selection.moveCursor(entry.getText().len, true);
+            state.routed_selection_start = null;
+            state.search.focus_requested = false;
+        }
+        entry.processEvents();
+        entry.draw();
+        if (entry.enter_pressed) {
+            if (searchApp(state, apps)) |app| result.launch = app.path;
+        }
+        entry.deinit();
     }
-    if (state.native) |native| state.search_ime.processEvents(native, &entry, .{}) else entry.processEvents();
-    entry.draw();
-    if (entry.enter_pressed) {
-        if (searchApp(state, apps)) |app| result.launch = app.path;
-    }
-    entry.deinit();
     state.search.changed();
 }
 fn searchApp(state: *State, apps: []const Catalog.App) ?Catalog.App {
@@ -427,7 +458,7 @@ fn searchApp(state: *State, apps: []const Catalog.App) ?Catalog.App {
     return null;
 }
 
-fn searchDetails(state: *State, config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, left: f32, width: f32, height: f32, result: *Result) void {
+fn searchDetails(state: *State, config: *const Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, left: f32, width: f32, height: f32, result: *Result) void {
     const app = searchApp(state, apps) orelse return;
     const panel_width = @max(0, width - left - 24);
     const panel_height = @max(0, height - 76);
@@ -435,21 +466,21 @@ fn searchDetails(state: *State, config: *Model.Config, apps: []const Catalog.App
     var panel = dvui.box(@src(), .{}, .{ .rect = .{ .x = left, .y = 24, .w = panel_width, .h = panel_height }, .padding = .{}, .margin = .{}, .corners = .all(Theme.radii.surface), .background = true, .color_fill = .{ .color = C.surface } });
     defer panel.deinit();
     paintIcon(icons, app, .{ .x = 32, .y = 32, .w = 72, .h = 72 }, 0);
-    label(@src(), app.name, .{ .x = 128, .y = 37, .w = @max(0, panel_width - 160), .h = 39 }, C.text, 26);
-    label(@src(), app.generic_name, .{ .x = 128, .y = 84, .w = @max(0, panel_width - 160), .h = 24 }, C.muted, 15);
-    if (Controls.button(@src(), "打开", .{ .tone = .primary }, .{ .rect = .{ .x = 32, .y = 148, .w = 128, .h = 40 }, .font = desktopFont(14) })) result.launch = app.path;
+    label(@src(), app.name, .{ .x = 128, .y = 37, .w = @max(0, panel_width - 160), .h = 39 }, C.text, .brand);
+    label(@src(), app.generic_name, .{ .x = 128, .y = 84, .w = @max(0, panel_width - 160), .h = 24 }, C.muted, .body);
+    if (Controls.button(@src(), "打开", .{ .tone = .primary }, .{ .rect = .{ .x = 32, .y = 148, .w = 128, .h = 40 }, .font = Theme.font(.control) })) result.launch = app.path;
     const pinned = config.findApp(app.id);
-    if (Controls.button(@src(), if (pinned != null) "取消固定" else "固定到磁贴", .{}, .{ .rect = .{ .x = if (panel_width >= 352) 176 else 32, .y = if (panel_width >= 352) 148 else 200, .w = 144, .h = 40 }, .font = desktopFont(14) })) {
+    if (Controls.button(@src(), if (pinned != null) "取消固定" else "固定到磁贴", .{}, .{ .rect = .{ .x = if (panel_width >= 352) 176 else 32, .y = if (panel_width >= 352) 148 else 200, .w = 144, .h = 40 }, .font = Theme.font(.control) })) {
         state.edit = if (pinned) |id| .{ .remove = id } else .{ .pin = Model.Text.init(app.id) catch return };
     }
     if (app.actions.len > 0) {
         var divider = dvui.box(@src(), .{}, .{ .rect = .{ .x = 32, .y = 266, .w = panel_width - 64, .h = 1 }, .background = true, .color_fill = .{ .color = C.divider } });
         divider.deinit();
-        label(@src(), "应用操作", .{ .x = 32, .y = 284, .w = panel_width - 64, .h = 24 }, C.muted, 14);
+        label(@src(), "应用操作", .{ .x = 32, .y = 284, .w = panel_width - 64, .h = 24 }, C.muted, .body);
         var actions_scroll = dvui.scrollArea(@src(), .{}, .{ .rect = .{ .x = 32, .y = 320, .w = panel_width - 64, .h = @max(0, panel_height - 344) }, .padding = .{}, .background = false });
         defer actions_scroll.deinit();
         for (app.actions, 0..) |action, index| {
-            if (Controls.button(@src(), action.name, .{ .align_x = 0 }, .{ .id_extra = index, .expand = .horizontal, .min_size_content = .{ .h = 40 }, .margin = .{ .h = 8 }, .font = desktopFont(14) })) {
+            if (Controls.button(@src(), action.name, .{ .align_x = 0 }, .{ .id_extra = index, .expand = .horizontal, .min_size_content = .{ .h = 40 }, .margin = .{ .h = 8 }, .font = Theme.font(.control) })) {
                 result.launch = app.path;
                 result.launch_action = action.id;
             }
@@ -457,7 +488,7 @@ fn searchDetails(state: *State, config: *Model.Config, apps: []const Catalog.App
     }
 }
 
-fn sidebar(state: *State, config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, height: f32, result: *Result) void {
+fn sidebar(state: *State, config: *const Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, height: f32, result: *Result) void {
     if (state.search.query().len > 0) {
         if (searchApp(state, apps)) |app| state.selected.tile = config.findApp(app.id) orelse 0;
     }
@@ -474,9 +505,9 @@ fn sidebar(state: *State, config: *Model.Config, apps: []const Catalog.App, icon
         count += 1;
     }
     _ = dvui.spacer(@src(), .{ .min_size_content = .{ .w = 312, .h = @as(f32, @floatFromInt(count)) * 58 } });
-    if (count == 0 and state.search.query().len > 0) label(@src(), "未找到应用", .{ .w = 312, .h = 48 }, C.muted, 16);
+    if (count == 0 and state.search.query().len > 0) label(@src(), "未找到应用", .{ .w = 312, .h = 48 }, C.muted, .section);
 }
-fn tiles(state: *State, config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, left: f32, width: f32, height: f32, result: *Result) void {
+fn tiles(state: *State, config: *const Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, left: f32, width: f32, height: f32, result: *Result) void {
     var scroll = dvui.scrollArea(@src(), .{ .scroll_info = &state.tiles_scroll }, .{ .rect = .{ .x = left, .y = 24, .w = @max(0, width - left - 24), .h = @max(0, height - 76) }, .padding = .{}, .margin = .{}, .background = false });
     defer scroll.deinit();
     var focus = dvui.focusGroup(@src(), .{}, .{});
@@ -488,7 +519,7 @@ fn tiles(state: *State, config: *Model.Config, apps: []const Catalog.App, icons:
     }
     var x: f32 = 0;
     var content_height = @max(272, height - 104);
-    const rows: usize = @intFromFloat(std.math.clamp(@floor((height - 120) / 112), 2, 16));
+    const rows = gridRows(height);
     for (config.groups[0..config.group_len], 0..) |group, index| {
         var placements: [Model.capacity]Model.Placement = undefined;
         const count = Model.pack(config, group.id, rows, &placements);
@@ -496,21 +527,17 @@ fn tiles(state: *State, config: *Model.Config, apps: []const Catalog.App, icons:
         for (placements[0..count]) |p| {
             columns = @max(columns, ((p.x + p.w + 3) / 4) * 4);
             content_height = @max(content_height, 48 + @as(f32, @floatFromInt(p.y + p.h)) * 112);
-            if (config.get(p.id).?.position == null) {
-                config.get(p.id).?.position = .{ .x = p.x, .y = p.y };
-                result.changed = true;
-            }
         }
         const group_width = @max(@as(f32, @floatFromInt(columns)) * 112 - 8, if (index + 1 == config.group_len) width - left - 24 - x else 0);
         var group_box = dvui.box(@src(), .{}, .{ .id_extra = index, .rect = .{ .x = x, .w = group_width, .h = content_height }, .padding = .{}, .margin = .{}, .background = false });
         const group_rs = group_box.data().rectScale();
         state.group_origin = .{ .x = group_rs.r.x, .y = group_rs.r.y + 48 * group_rs.s };
         state.group_scale = group_rs.s;
-        label(@src(), group.name.slice(), .{ .y = 8, .w = group_width, .h = 28 }, C.muted, 16);
+        label(@src(), group.name.slice(), .{ .y = 8, .w = group_width, .h = 28 }, C.muted, .section);
         const group_target: Target = .{ .group = group.id };
         dropZone(state, group_box.data(), group_target, false);
         for (placements[0..count]) |p| {
-            const tile = config.get(p.id) orelse continue;
+            const tile = config.getConst(p.id) orelse continue;
             const destination: dvui.Rect = .{ .x = @as(f32, @floatFromInt(p.x)) * 112, .y = 48 + @as(f32, @floatFromInt(p.y)) * 112, .w = @as(f32, @floatFromInt(p.w)) * 112 - 8, .h = @as(f32, @floatFromInt(p.h)) * 112 - 8 };
             appButton(state, config, apps, icons, targetFor(tile.*), animatedTileRect(state, p.id, destination), false, @intCast(p.id), result);
         }
@@ -550,14 +577,14 @@ fn dropZone(state: *State, wd: *dvui.WidgetData, target: Target, center: bool) v
     }
 }
 // Keep tile shades stable across moves while drawing from the active theme.
-fn tileFill(config: *Model.Config, target: Target) dvui.Color {
-    if (config.get(target.tile)) |tile| if (tile.folder or tile.parent != 0) return C.raised;
+fn tileFill(config: *const Model.Config, target: Target) dvui.Color {
+    if (config.getConst(target.tile)) |tile| if (tile.folder or tile.parent != 0) return C.raised;
     const shade: f32 = @floatFromInt(std.hash.Wyhash.hash(0, target.app.slice()) % 5);
     return C.surface.lerp(C.raised, 0.25 + shade * 0.15);
 }
 
-fn appButton(state: *State, config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, target: Target, rect: dvui.Rect, row: bool, id: usize, result: *Result) void {
-    const tile = config.get(target.tile);
+fn appButton(state: *State, config: *const Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, target: Target, rect: dvui.Rect, row: bool, id: usize, result: *Result) void {
+    const tile = config.getConst(target.tile);
     const folder = if (tile) |t| t.folder else false;
     const app = appById(apps, target.app.slice());
     const name = if (folder) tile.?.title.slice() else if (app) |a| a.name else target.app.slice();
@@ -612,7 +639,7 @@ fn appButton(state: *State, config: *Model.Config, apps: []const Catalog.App, ic
     const source_drag = if (state.drag) |drag| drag.active and drag.row == row and sameTarget(drag.source, target) else false;
     if (!row) if (state.landing) |*landing| {
         const landed_id = if (landing.source.tile != 0) landing.source.tile else config.findApp(landing.source.app.slice()) orelse 0;
-        const landed = config.get(landed_id);
+        const landed = config.getConst(landed_id);
         const visible_id = if (landed) |item| (if (item.parent != 0 and state.folder != item.parent) item.parent else item.id) else landed_id;
         if (target.tile == visible_id and !landing.resolved) {
             landing.to = bounds;
@@ -660,9 +687,9 @@ fn closeFolder(state: *State) void {
     state.folder_started = dvui.frameTimeNS();
     dvui.refresh(null, @src(), null);
 }
-fn folderPopup(state: *State, config: *Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, width: f32, height: f32, backdrop_blur: ?*dvui.BlurBackdrop, result: *Result) void {
+fn folderPopup(state: *State, config: *const Model.Config, apps: []const Catalog.App, icons: ?*DesktopIcons.Service, width: f32, height: f32, backdrop_blur: ?*dvui.BlurBackdrop, result: *Result) void {
     const folder_id = state.folder orelse return;
-    const folder = config.get(folder_id) orelse {
+    const folder = config.getConst(folder_id) orelse {
         state.folder = null;
         return;
     };
@@ -685,7 +712,7 @@ fn folderPopup(state: *State, config: *Model.Config, apps: []const Catalog.App, 
     const panel_width = @min(width - 48, @max(360, content_width + 64));
     const panel_height = @min(height - 48, content_height + 112);
     const target: dvui.Rect = .{ .x = (width - panel_width) / 2, .y = (height - panel_height) / 2, .w = panel_width, .h = panel_height };
-    const collapsed: dvui.Rect = .{ .x = target.x + 32, .y = target.y + 40, .w = target.w - 64, .h = target.h - 48 };
+    const collapsed: dvui.Rect = .{ .x = target.x + 32, .y = target.y + 40, .w = @max(0, target.w - 64), .h = @max(0, target.h - 48) };
     var rect = interpolate(collapsed, target, openness);
     const old_alpha = dvui.alpha(openness);
     defer dvui.alphaSet(old_alpha);
@@ -706,7 +733,7 @@ fn folderPopup(state: *State, config: *Model.Config, apps: []const Catalog.App, 
     // Tint and border sit over the blurred sample; foreground content stays sharp.
     var surface = dvui.box(@src(), .{}, Controls.menuSurfaceOptions(.{ .rect = .{ .w = rect.w, .h = rect.h }, .padding = .{} }));
     surface.deinit();
-    label(@src(), folder.title.slice(), .{ .x = 32, .y = 24, .w = @max(0, rect.w - 64), .h = 40 }, C.text, 24);
+    label(@src(), folder.title.slice(), .{ .x = 32, .y = 24, .w = @max(0, rect.w - 64), .h = 40 }, C.text, .page);
     var scroll = dvui.scrollArea(@src(), .{ .scroll_info = &state.folder_scroll }, .{ .rect = .{ .x = (rect.w - content_width) / 2, .y = 88, .w = content_width + 12, .h = @max(0, rect.h - 112) }, .padding = .{}, .margin = .{}, .background = false });
     defer scroll.deinit();
     var focus = dvui.focusGroup(@src(), .{}, .{});
@@ -725,28 +752,30 @@ fn closeMenu(ptr: *anyopaque, _: dvui.MenuWidget.CloseReason) void {
     state.menu = null;
 }
 fn menuItem(src: std.builtin.SourceLocation, name: []const u8, id: usize) bool {
-    return Controls.menuRow(src, name, .{}, .{ .id_extra = id, .font = desktopFont(14) });
+    return Controls.menuRow(src, name, .{}, .{ .id_extra = id, .font = Theme.font(.control) });
 }
 fn beginRename(state: *State, kind: @FieldType(Rename, "kind"), id: u64, group: u64, name: []const u8) void {
-    if (state.native) |native| state.rename_ime.deinit(native.gpa);
+    if (state.ime_allocator orelse if (state.native) |native| native.gpa else null) |allocator| {
+        state.rename_ime.deinit(allocator);
+    }
     var rename: Rename = .{ .kind = kind, .id = id, .group = group };
     const len = @min(name.len, rename.buffer.len - 1);
     @memcpy(rename.buffer[0..len], name[0..len]);
     state.rename = rename;
     state.menu = null;
 }
-fn menuHeading(text: []const u8, size: f32, color: dvui.Color, space: f32) void {
-    dvui.labelNoFmt(@src(), text, .{}, .{ .id_extra = @truncate(std.hash.Wyhash.hash(0, text)), .expand = .horizontal, .font = desktopFont(size), .color_text = .{ .color = color }, .padding = .{ .x = 6, .y = 6, .w = 6, .h = 6 }, .margin = .{ .h = space } });
+fn menuHeading(text: []const u8, role: Theme.Role, color: dvui.Color, space: f32) void {
+    dvui.labelNoFmt(@src(), text, .{}, .{ .id_extra = @truncate(std.hash.Wyhash.hash(0, text)), .expand = .horizontal, .font = Theme.font(role), .color_text = .{ .color = color }, .padding = .{ .x = 6, .y = 6, .w = 6, .h = 6 }, .margin = .{ .h = space } });
 }
-fn showMenu(state: *State, config: *Model.Config, apps: []const Catalog.App, width: f32, height: f32, result: *Result) void {
+fn showMenu(state: *State, config: *const Model.Config, apps: []const Catalog.App, width: f32, height: f32, result: *Result) void {
     const menu = state.menu orelse return;
     const previous = dvui.MenuWidget.Root.set(.{ .ptr = state, .close = closeMenu });
     defer _ = dvui.MenuWidget.Root.set(previous);
     var floating = dvui.floatingMenu(@src(), .{ .from = .{ .x = menu.point.x, .y = menu.point.y }, .avoid = .none, .style = .popup }, Controls.menuSurfaceOptions(.{ .min_size_content = .{ .w = @min(240, width - 16) }, .max_size_content = .{ .w = @min(240, width - 16), .h = @max(0, height - 32) } }));
     defer floating.deinit();
-    const tile = config.get(menu.target.tile);
+    const tile = config.getConst(menu.target.tile);
     const app = appById(apps, menu.target.app.slice());
-    if (tile != null or app != null) menuHeading(if (tile != null and tile.?.folder) tile.?.title.slice() else if (app) |a| a.name else menu.target.app.slice(), 18, C.text, 12);
+    if (tile != null or app != null) menuHeading(if (tile != null and tile.?.folder) tile.?.title.slice() else if (app) |a| a.name else menu.target.app.slice(), .section, C.text, 12);
     if (menu.page != .main) {
         if (menuItem(@src(), "返回", 0)) {
             state.menu = menu;
@@ -764,17 +793,17 @@ fn showMenu(state: *State, config: *Model.Config, apps: []const Catalog.App, wid
                     found = true;
                     if (menuItem(@src(), folder.title.slice(), @intCast(folder.id))) state.edit = .{ .move = .{ .id = value.id, .parent = folder.id, .group = folder.group } };
                 }
-                if (!found) menuHeading("没有可加入的文件夹", 14, C.muted, 0);
+                if (!found) menuHeading("没有可加入的文件夹", .body, C.muted, 0);
             }
         }
     } else {
         if (tile) |value| {
-            menuHeading("调整大小", 14, C.muted, 8);
+            menuHeading("调整大小", .body, C.muted, 8);
             {
                 var sizes = dvui.box(@src(), .{ .dir = .horizontal }, .{ .expand = .horizontal, .margin = .{ .h = 16 }, .padding = .{} });
                 defer sizes.deinit();
                 inline for (.{ .{ "小", Model.Size.small }, .{ "中", Model.Size.medium }, .{ "宽", Model.Size.wide } }, 0..) |size, index| {
-                    if (Controls.button(@src(), size[0], .{ .tone = if (value.size == size[1]) .primary else .neutral }, .{ .id_extra = index, .min_size_content = .{ .w = 66, .h = 40 }, .padding = .{}, .margin = .{ .w = if (index == 2) 0 else 8 }, .font = desktopFont(15) })) state.edit = .{ .size = .{ .id = value.id, .value = size[1] } };
+                    if (Controls.button(@src(), size[0], .{ .tone = if (value.size == size[1]) .primary else .neutral }, .{ .id_extra = index, .min_size_content = .{ .w = 66, .h = 40 }, .padding = .{}, .margin = .{ .w = if (index == 2) 0 else 8 }, .font = Theme.font(.control) })) state.edit = .{ .size = .{ .id = value.id, .value = size[1] } };
                 }
             }
             if (menuItem(@src(), "移动到分组…", 0)) {
@@ -807,7 +836,7 @@ fn showMenu(state: *State, config: *Model.Config, apps: []const Catalog.App, wid
             }
         }
         if (app) |a| if (a.actions.len > 0) {
-            menuHeading("应用操作", 13, C.muted, 0);
+            menuHeading("应用操作", .caption, C.muted, 0);
             for (a.actions, 0..) |action, index| {
                 if (menuItem(@src(), action.name, index)) {
                     result.launch = a.path;
@@ -828,19 +857,30 @@ fn renameDialog(state: *State, width: f32, height: f32) void {
         .folder, .group => "重命名",
         .new_folder => "新建文件夹",
         .new_group => "新建分组",
-    }, .{ .w = rect.w - 48, .h = 28 }, C.text, 20);
-    var entry: dvui.TextEntryWidget = undefined;
-    if (state.native) |native| native.text_input.beginClipboardScope();
-    entry.init(@src(), .{ .text = .{ .buffer = &rename.buffer } }, Controls.inputOptions(.{ .rect = .{ .y = 44, .w = rect.w - 48, .h = 44 }, .font = desktopFont(16), .label = .{ .text = "名称" }, .padding = .all(10) }));
-    if (state.native) |native| state.rename_ime.clipboard_requested = native.text_input.endClipboardScope();
-    if (rename.focus) {
-        dvui.focusWidget(entry.data().id, null, null);
-        rename.focus = false;
+    }, .{ .w = rect.w - 48, .h = 28 }, C.text, .page);
+    const opts = Controls.inputOptions(.{ .rect = .{ .y = 44, .w = rect.w - 48, .h = 44 }, .font = Theme.font(.control), .label = .{ .text = "名称" }, .padding = .all(10) });
+    var enter = false;
+    if (state.native) |native| {
+        state.ime_allocator = native.gpa;
+        const entry = state.rename_ime.textEntry(native, @src(), .{ .text = .{ .buffer = &rename.buffer } }, opts, .{});
+        if (rename.focus) {
+            dvui.focusWidget(entry.data().id, null, null);
+            rename.focus = false;
+        }
+        enter = entry.enter_pressed;
+        entry.deinit();
+    } else {
+        var entry: dvui.TextEntryWidget = undefined;
+        entry.init(@src(), .{ .text = .{ .buffer = &rename.buffer } }, opts);
+        if (rename.focus) {
+            dvui.focusWidget(entry.data().id, null, null);
+            rename.focus = false;
+        }
+        entry.processEvents();
+        entry.draw();
+        enter = entry.enter_pressed;
+        entry.deinit();
     }
-    if (state.native) |native| state.rename_ime.processEvents(native, &entry, .{}) else entry.processEvents();
-    entry.draw();
-    const enter = entry.enter_pressed;
-    entry.deinit();
     const save = plainButton(@src(), state, "保存", .{ .x = rect.w - 128, .y = 112, .w = 80, .h = 40 });
     const cancel = plainButton(@src(), state, "取消", .{ .y = 112, .w = 80, .h = 40 });
     if ((enter or save) and std.mem.sliceTo(&rename.buffer, 0).len > 0) {
@@ -856,17 +896,7 @@ fn applyEdit(state: *State, config: *Model.Config) !void {
         .pin => |app| {
             state.selected.tile = try config.pin(app.slice());
         },
-        .remove, .dissolve => |id| {
-            const parent = if (config.get(id)) |tile| tile.parent else 0;
-            config.remove(id);
-            if (parent != 0) {
-                var occupied = false;
-                for (config.tiles[0..config.len]) |tile| if (tile.parent == parent) {
-                    occupied = true;
-                };
-                if (!occupied) config.remove(parent);
-            }
-        },
+        .remove, .dissolve => |id| config.remove(id),
         .remove_folder => |id| {
             var index: usize = 0;
             while (index < config.len) {
@@ -1011,4 +1041,21 @@ test "launcher drop creates one-level folder and moving final member removes it"
     try applyEdit(&state, &config);
     try std.testing.expect(config.get(folder) == null);
     try config.validate();
+}
+
+test "launcher failed edit restores config without clobbering prior undo snapshot" {
+    var config = Model.Config.init();
+    var state: State = .{};
+    state.edit = .{ .pin = try Model.Text.init("first.desktop") };
+    try std.testing.expect(commitEdit(&state, &config));
+    try std.testing.expectEqual(@as(usize, 1), config.len);
+    try std.testing.expect(state.undo != null);
+    try std.testing.expectEqual(@as(usize, 0), state.undo.?.len);
+
+    state.edit = .{ .rename = .{ .kind = .new_group } };
+    try std.testing.expect(!commitEdit(&state, &config));
+    try std.testing.expectEqual(@as(usize, 1), config.len);
+    try std.testing.expect(state.undo != null);
+    try std.testing.expectEqual(@as(usize, 0), state.undo.?.len);
+    try std.testing.expectEqualStrings("EmptyName", state.message.?);
 }

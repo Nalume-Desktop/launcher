@@ -42,6 +42,12 @@ pub const Config = struct {
         }
         return null;
     }
+    pub fn getConst(self: *const Config, id: u64) ?*const Tile {
+        for (self.tiles[0..self.len]) |*t| {
+            if (t.id == id) return t;
+        }
+        return null;
+    }
     pub fn findApp(self: *const Config, app: []const u8) ?u64 {
         for (self.tiles[0..self.len]) |*t| {
             if (!t.folder and std.mem.eql(u8, t.app.slice(), app)) return t.id;
@@ -114,7 +120,7 @@ pub const Config = struct {
             t.group = group;
         }
         const old = t.parent;
-        if (old != parent or previous_group != group) t.position = null;
+        if (old != parent or previous_group != t.group) t.position = null;
         t.parent = parent;
         if (t.folder) {
             for (self.tiles[0..self.len]) |*child| {
@@ -141,7 +147,7 @@ pub const Config = struct {
         if (f < dest) std.mem.copyForwards(Tile, self.tiles[f..dest], self.tiles[f + 1 .. dest + 1]) else if (f > dest) std.mem.copyBackwards(Tile, self.tiles[dest + 1 .. f + 1], self.tiles[dest..f]);
         self.tiles[dest] = tile;
     }
-    pub fn validate(self: *Config) !void {
+    pub fn validate(self: *const Config) !void {
         if (self.len > capacity or self.group_len == 0 or self.group_len > 32 or self.next_id < 2) return error.InvalidLayout;
         for (self.groups[0..self.group_len], 0..) |g, i| {
             if (g.id == 0 or g.id >= self.next_id or g.name.len == 0) return error.InvalidLayout;
@@ -162,7 +168,7 @@ pub const Config = struct {
                 if (other.id == t.id or (!t.folder and !other.folder and std.mem.eql(u8, t.app.slice(), other.app.slice()))) return error.InvalidLayout;
             }
             if (t.parent != 0) {
-                const p = self.get(t.parent) orelse return error.InvalidLayout;
+                const p = self.getConst(t.parent) orelse return error.InvalidLayout;
                 if (!p.folder or t.folder or p.parent != 0 or p.group != t.group) return error.InvalidLayout;
             }
         }
@@ -263,6 +269,24 @@ pub fn pack(config: *const Config, group: u64, rows_arg: usize, out: *[capacity]
     }
     return count;
 }
+
+pub fn backfillPositions(config: *Config, rows_arg: usize) bool {
+    var changed = false;
+    var placements: [capacity]Placement = undefined;
+    for (config.groups[0..config.group_len]) |group| {
+        const count = pack(config, group.id, rows_arg, &placements);
+        for (placements[0..count]) |p| {
+            if (config.get(p.id)) |tile| {
+                if (tile.position == null) {
+                    tile.position = .{ .x = p.x, .y = p.y };
+                    changed = true;
+                }
+            }
+        }
+    }
+    return changed;
+}
+
 test "typing opens sidebar and clearing closes even an initially open sidebar" {
     var s: Search = .{ .sidebar = false };
     try std.testing.expect(!s.append("\n"));

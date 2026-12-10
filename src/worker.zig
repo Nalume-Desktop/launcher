@@ -5,7 +5,7 @@ const Model = @import("model.zig");
 pub const Catalog = @import("catalog.zig");
 pub const Storage = @import("storage.zig");
 pub const Files = @import("desktop_launch");
-const a = std.heap.smp_allocator;
+
 pub const Environment = struct {
     home: ?[]const u8 = null,
     data_home: ?[]const u8 = null,
@@ -17,7 +17,7 @@ pub const Environment = struct {
 };
 pub const Refresh = struct {
     catalog: ?Catalog.Catalog = null,
-    loaded: ?Storage.Loaded = null,
+    loaded: ?*Storage.Loaded = null,
     catalog_error: ?anyerror = null,
     load_error: ?anyerror = null,
 };
@@ -25,21 +25,25 @@ pub const Completion = union(enum) {
     refresh: Refresh,
     save: struct { hash: ?u64 = null, err: ?anyerror = null },
     launch: struct { err: ?anyerror = null },
-    /// Releases an unclaimed catalog; clear refresh.catalog after moving it out.
-    pub fn deinit(self: *Completion) void {
+    /// Releases an unclaimed catalog or loaded config; clear refresh.catalog after moving it out.
+    pub fn deinit(self: *Completion, allocator: std.mem.Allocator) void {
         if (self.* == .refresh) {
             if (self.refresh.catalog) |*catalog| catalog.deinit();
             self.refresh.catalog = null;
+            if (self.refresh.loaded) |loaded| allocator.destroy(loaded);
+            self.refresh.loaded = null;
         }
     }
 };
 pub const Launch = struct { path: Files.Text, action: ?Files.Text = null };
 const Request = union(enum) {
-    refresh,
-    save: struct { config: Model.Config, expected: ?u64 },
+    load,
+    refresh_catalog,
+    save: struct { config: *Model.Config, expected: ?u64 },
     launch: Launch,
 };
 pub const Worker = struct {
+    allocator: std.mem.Allocator,
     io: std.Io,
     arena: std.heap.ArenaAllocator,
     env: Environment,
@@ -47,17 +51,18 @@ pub const Worker = struct {
     thread: ?std.Thread = null,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
+    done: std.Io.Condition = .init,
     stopping: bool = false,
     outstanding: bool = true,
-    pending: ?Request = .refresh,
+    pending: ?Request = .load,
     completion: ?Completion = null,
 
-    /// Copies all borrowed strings before spawning and queues startup refresh.
+    /// Copies all borrowed strings before spawning and queues startup load.
     /// Allocation only: path derivation, disk access and service creation are on worker.
-    pub fn create(io: std.Io, env: Environment, settings_path: ?[]const u8) !*Worker {
-        const self = try a.create(Worker);
-        errdefer a.destroy(self);
-        var arena = std.heap.ArenaAllocator.init(a);
+    pub fn create(allocator: std.mem.Allocator, io: std.Io, env: Environment, settings_path: ?[]const u8) !*Worker {
+        const self = try allocator.create(Worker);
+        errdefer allocator.destroy(self);
+        var arena = std.heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
         const owned = arena.allocator();
         var copied: Environment = .{};
@@ -65,7 +70,7 @@ pub const Worker = struct {
             if (@field(env, field)) |value| @field(copied, field) = try owned.dupe(u8, value);
         }
         const copied_path = if (settings_path) |path| try owned.dupe(u8, path) else null;
-        self.* = .{ .io = io, .arena = arena, .env = copied, .settings_path = copied_path };
+        self.* = .{ .allocator = allocator, .io = io, .arena = arena, .env = copied, .settings_path = copied_path };
         self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
         return self;
     }
@@ -79,11 +84,22 @@ pub const Worker = struct {
         return true;
     }
     /// False means busy (including an unread completion); caller retains request.
-    pub fn submitRefresh(self: *Worker) bool {
-        return self.submit(.refresh);
+    pub fn submitLoad(self: *Worker) bool {
+        return self.submit(.load);
+    }
+    pub fn submitCatalogRefresh(self: *Worker) bool {
+        return self.submit(.refresh_catalog);
     }
     pub fn submitSave(self: *Worker, config: *const Model.Config, expected: ?u64) bool {
-        return self.submit(.{ .save = .{ .config = config.*, .expected = expected } });
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock(self.io);
+        if (self.stopping or self.outstanding) return false;
+        const copy = self.allocator.create(Model.Config) catch return false;
+        copy.* = config.*;
+        self.pending = .{ .save = .{ .config = copy, .expected = expected } };
+        self.outstanding = true;
+        self.wake.signal(self.io);
+        return true;
     }
     pub fn submitLaunch(self: *Worker, request: Launch) bool {
         return self.submit(.{ .launch = request });
@@ -92,6 +108,14 @@ pub const Worker = struct {
         if (!self.mutex.tryLock()) return true;
         defer self.mutex.unlock(self.io);
         return self.outstanding;
+    }
+    /// Blocks until any in-flight request has produced a completion (or worker is idle).
+    pub fn waitForCompletion(self: *Worker) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.outstanding and self.completion == null and !self.stopping) {
+            self.done.waitUncancelable(self.io, &self.mutex);
+        }
     }
     /// Ownership transfers exactly once. Caller must deinit the returned completion.
     pub fn poll(self: *Worker) ?Completion {
@@ -108,35 +132,46 @@ pub const Worker = struct {
         self.mutex.lockUncancelable(self.io);
         self.stopping = true;
         self.wake.signal(self.io);
+        self.done.broadcast(self.io);
         self.mutex.unlock(self.io);
         self.thread.?.join();
-        if (self.completion) |*completion| completion.deinit();
+        if (self.completion) |*completion| completion.deinit(self.allocator);
         self.arena.deinit();
-        a.destroy(self);
+        const allocator = self.allocator;
+        allocator.destroy(self);
     }
     fn execute(self: *Worker, request: *const Request) Completion {
         switch (request.*) {
-            .refresh => {
+            .load, .refresh_catalog => {
                 var result: Refresh = .{};
-                result.catalog = Catalog.scan(a, self.io, .{ .home = self.env.home, .data_home = self.env.data_home, .data_dirs = self.env.data_dirs, .locale = self.env.locale, .current_desktop = self.env.current_desktop, .path = self.env.path }) catch |err| blk: {
+                result.catalog = Catalog.scan(self.allocator, self.io, .{ .home = self.env.home, .data_home = self.env.data_home, .data_dirs = self.env.data_dirs, .locale = self.env.locale, .current_desktop = self.env.current_desktop, .path = self.env.path }) catch |err| blk: {
                     result.catalog_error = err;
                     break :blk null;
                 };
-                const path = Storage.configPath(a, self.settings_path) catch |err| {
+                if (request.* == .refresh_catalog) return .{ .refresh = result };
+                const path = Storage.configPath(self.allocator, self.settings_path) catch |err| {
                     result.load_error = err;
                     return .{ .refresh = result };
                 };
-                defer if (path) |p| a.free(p);
-                result.loaded = Storage.load(a, self.io, path) catch |err| blk: {
+                defer if (path) |p| self.allocator.free(p);
+                const loaded = self.allocator.create(Storage.Loaded) catch |err| {
                     result.load_error = err;
-                    break :blk null;
+                    return .{ .refresh = result };
                 };
+                if (Storage.loadInto(self.allocator, self.io, path, &loaded.config)) |hash| {
+                    loaded.hash = hash;
+                    result.loaded = loaded;
+                } else |err| {
+                    self.allocator.destroy(loaded);
+                    result.load_error = err;
+                }
                 return .{ .refresh = result };
             },
-            .save => |*snapshot| {
-                const path = Storage.configPath(a, self.settings_path) catch |err| return .{ .save = .{ .err = err } };
-                defer if (path) |p| a.free(p);
-                const hash = Storage.save(a, self.io, path, &snapshot.config, snapshot.expected) catch |err| return .{ .save = .{ .err = err } };
+            .save => |snapshot| {
+                defer self.allocator.destroy(snapshot.config);
+                const path = Storage.configPath(self.allocator, self.settings_path) catch |err| return .{ .save = .{ .err = err } };
+                defer if (path) |p| self.allocator.free(p);
+                const hash = Storage.save(self.allocator, self.io, path, snapshot.config, snapshot.expected) catch |err| return .{ .save = .{ .err = err } };
                 return .{ .save = .{ .hash = hash } };
             },
             .launch => |request_launch| {
@@ -162,27 +197,29 @@ pub const Worker = struct {
             self.mutex.lockUncancelable(self.io);
             std.debug.assert(self.completion == null);
             self.completion = result;
+            self.done.broadcast(self.io);
         }
     }
 };
 
 test "launcher worker owns environment and never waits in owner calls" {
+    const allocator = std.testing.allocator;
     const io = std.testing.io;
     var borrowed = [_]u8{'x'};
-    const worker = try Worker.create(io, .{ .data_dirs = &borrowed, .data_home = "relative-ignored" }, null);
+    const worker = try Worker.create(allocator, io, .{ .data_dirs = &borrowed, .data_home = "relative-ignored" }, null);
     defer worker.destroy();
     borrowed[0] = 'y';
     try std.testing.expectEqualStrings("x", worker.env.data_dirs.?);
     worker.mutex.lockUncancelable(io);
     try std.testing.expect(worker.poll() == null);
     try std.testing.expect(worker.busy());
-    try std.testing.expect(!worker.submitRefresh());
+    try std.testing.expect(!worker.submitCatalogRefresh());
     worker.mutex.unlock(io);
     var done = false;
-    for (0..100_000) |_| {
+    for (0..500) |_| {
         if (worker.poll()) |value| {
             var completion = value;
-            defer completion.deinit();
+            defer completion.deinit(allocator);
             try std.testing.expect(completion == .refresh);
             try std.testing.expect(completion.refresh.catalog_error == null);
             try std.testing.expect(completion.refresh.load_error == null);
@@ -191,13 +228,13 @@ test "launcher worker owns environment and never waits in owner calls" {
             done = true;
             break;
         }
-        try std.Thread.yield();
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     }
     try std.testing.expect(done);
-    // Destroy must finish this accepted refresh and release its unread catalog.
-    for (0..100_000) |_| {
-        if (worker.submitRefresh()) return;
-        try std.Thread.yield();
+    // Destroy must finish this accepted catalog refresh and release its unread catalog.
+    for (0..500) |_| {
+        if (worker.submitCatalogRefresh()) return;
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     }
     return error.TestSubmitTimedOut;
 }

@@ -182,10 +182,8 @@ const Builder = struct {
                 const entry = document.entry(self.env.locale orelse "") catch continue;
                 var actions: std.ArrayList(Action) = .empty;
                 for (try document.list("Desktop Entry", "Actions")) |action_id| {
-                    _ = document.action(action_id, self.env.locale orelse "") catch continue;
-                    const section = try std.fmt.allocPrint(self.scratch, "Desktop Action {s}", .{action_id});
-                    defer self.scratch.free(section);
-                    try actions.append(self.a, .{ .id = try self.a.dupe(u8, action_id), .name = try self.a.dupe(u8, document.localized(section, "Name", self.env.locale orelse "").?) });
+                    const action = document.action(action_id, self.env.locale orelse "") catch continue;
+                    try actions.append(self.a, .{ .id = try self.a.dupe(u8, action_id), .name = try self.a.dupe(u8, action.name) });
                 }
                 try self.apps.append(self.a, .{
                     .id = id,
@@ -289,7 +287,7 @@ test "catalog visibility localization home fallback and query terms" {
     try fixture(tmp.dir, prefix ++ "missing.desktop", "[Desktop Entry]\nType=Application\nName=Missing\nTryExec=catalog-no-such-program\n");
     var buffer: [4096]u8 = undefined;
     const n = try tmp.dir.realPath(t.io, &buffer);
-    var catalog = try scan(t.allocator, t.io, .{ .home = buffer[0..n], .data_dirs = "relative:also-relative", .locale = "fr_CA.UTF-8", .current_desktop = "Zushell:KDE" });
+    var catalog = try scan(t.allocator, t.io, .{ .home = buffer[0..n], .data_dirs = "relative:also-relative", .locale = "fr_CA.UTF-8", .current_desktop = "Nalume:KDE" });
     defer catalog.deinit();
     try t.expectEqual(@as(usize, 1), catalog.apps.len);
     const app = catalog.apps[0];

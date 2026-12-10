@@ -11,5 +11,6 @@ test {
     _ = storage;
     _ = settings;
     _ = worker;
+    _ = controller;
     _ = ui;
 }
